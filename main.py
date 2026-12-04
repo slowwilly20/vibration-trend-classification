@@ -13,6 +13,18 @@ Contract (from the bounty page + the program/v1 harness):
     ``{"label": <str>, "onset_time": <float|null>}``.
   - Labels: ``no_change`` | ``insufficient_data`` | ``step_stable`` |
     ``sustained_rise`` | ``spike_recovery``.
+  - insufficient_data rules (official brief, verbatim from the
+    competition API): A. fewer than 15 active readings (low inactive
+    readings excluded; glitches during active periods count). B. the
+    last active time minus the first active time is less than 14 days
+    (active glitches count as timestamps). A or B takes precedence
+    regardless of shape. C. A and B do not apply, and a clear upward
+    departure only at the very end has 2-5 elevated active readings
+    after excluding glitches, with under 7 days from the departure
+    midpoint to the last active time: also insufficient_data (a
+    restart transient, a return to an earlier high regime, or a lone
+    glitch does not trigger C; classify any earlier confirmed change
+    as such). Times are elapsed days.
 
 Method (all standard library, deterministic, O(n log n)):
   1. Work in log space (amplitudes are multiplicative).
@@ -28,6 +40,11 @@ Method (all standard library, deterministic, O(n log n)):
      split points around the bin-level onset and keep the split with the
      lowest robust two-segment cost. Onset = midpoint of the two
      bracketing sample times.
+  6. Rules A/B/C gate the answer: fewer than 15 active readings, or an
+     active span under 14 days, is insufficient_data regardless of
+     shape; an upward departure only at the very end, with 2-5 elevated
+     tail readings over under 7 days, is insufficient_data too (unless
+     an earlier confirmed change exists, which is then the answer).
 """
 
 import json
@@ -118,6 +135,208 @@ def drop_isolated_spikes(ts, ys):
     ts = [t for i, t in enumerate(ts) if keep[i]]
     ys = [y for i, y in enumerate(ys) if keep[i]]
     return ts, ys
+
+
+def glitch_mask(ys):
+    """Boolean mask of isolated one-sample spikes: a point far from both
+    neighbours while the neighbours agree. Same rule as
+    drop_isolated_spikes, reported instead of removed -- rule C counts
+    elevated readings after excluding glitches but uses the full active
+    timestamps (glitches included) for its time calculations."""
+    n = len(ys)
+    mask = [False] * n
+    for i in range(1, n - 1):
+        lo, hi = ys[i - 1], ys[i + 1]
+        ref = (lo + hi) / 2.0
+        if abs(ys[i] - ref) > 0.55 and abs(hi - lo) < 0.25:
+            mask[i] = True
+    return mask
+
+
+def tail_rule_c(active_ts, active_ys, onset, pre_level, lift, lift_min):
+    """Rule C (official brief): a clear upward departure only at the very
+    end, with 2-5 elevated active readings after excluding glitches and
+    under 7 days from the departure midpoint to the last active time, is
+    insufficient_data -- too little post-onset evidence to confirm a
+    change. Returns True when C fires."""
+    if lift <= 0:
+        return False
+    n = len(active_ts)
+    if n < 3:
+        return False
+    glitch = glitch_mask(active_ys)
+    thr = pre_level + max(0.15, 0.5 * lift)
+    elev = [i for i in range(n)
+            if active_ts[i] >= onset and active_ys[i] >= thr
+            and not glitch[i]]
+    if not 2 <= len(elev) <= 5:
+        return False
+    first_elev = elev[0]
+    # The departure must run to the end: the last readings stay up. A
+    # rise that decays again is a restart transient, not a departure.
+    if median(active_ys[max(0, n - 3):]) < thr:
+        return False
+    # At most one non-elevated reading after the departure begins: more
+    # dips mean the "departure" is noise or a transient, not a clear rise.
+    dips = [i for i in range(first_elev, n)
+            if not glitch[i] and active_ys[i] < thr]
+    if len(dips) > 1:
+        return False
+    # Time: last active timestamp minus the midpoint between the last
+    # pre-departure active timestamp and the first elevated tail
+    # timestamp -- under 7 days. Glitches count as timestamps here.
+    pre_idx = [i for i in range(n) if active_ts[i] < onset]
+    if not pre_idx:
+        return False
+    midpoint = (active_ts[pre_idx[-1]] + active_ts[first_elev]) / 2.0
+    if active_ts[-1] - midpoint >= 7.0:
+        return False
+    # Not a return to an earlier high regime: the earliest part of the
+    # series must sit clearly below the tail level.
+    pre = active_ys[:first_elev]
+    if pre:
+        k = max(3, len(pre) // 4)
+        early_level = median(pre[:k])
+        tail_level = median([active_ys[i] for i in elev])
+        if early_level >= tail_level - max(0.15, 0.3 * lift):
+            return False
+    return True
+
+
+def earlier_confirmed_change(active_ts, active_ys, before_t, lift_min):
+    """Rule C's companion: classify any earlier confirmed change as such.
+    Looks for a clear step in the active readings before before_t.
+    Confirmation needs >=6 readings strictly before the split spanning
+    >=10 days and >=7 readings at/after it spanning >=14 days.
+    Returns the onset time or None."""
+    idx = [i for i, t in enumerate(active_ts) if t < before_t]
+    if len(idx) < 13:
+        return None
+    ts = [active_ts[i] for i in idx]
+    ys = [active_ys[i] for i in idx]
+    _, k = best_split(ys)
+    if k <= 0:
+        return None
+    if k < 6 or len(ys) - k < 7:
+        return None
+    if ts[k - 1] - ts[0] < 10.0:
+        return None
+    if ts[-1] - ts[k] < 14.0:
+        return None
+    pre = sum(ys[:k]) / k
+    post = sum(ys[k:]) / (len(ys) - k)
+    if abs(post - pre) < lift_min:
+        return None
+    return round((ts[k - 1] + ts[k]) / 2.0, 4)
+
+
+def finalize_change(label, onset, active_ts, active_ys, pre_level, lift,
+                    lift_min):
+    """Apply rule C to an upward change found at the very end of the
+    series: too few elevated tail readings over too short a time is
+    insufficient_data, unless an earlier confirmed change exists (then
+    that change is the answer). Other labels pass through untouched."""
+    if label not in ("step_stable", "sustained_rise"):
+        return label, onset
+    if onset is None:
+        return label, onset
+    if not tail_rule_c(active_ts, active_ys, onset, pre_level, lift,
+                       lift_min):
+        return label, onset
+    earlier = earlier_confirmed_change(active_ts, active_ys, onset,
+                                       lift_min)
+    if earlier is not None:
+        return "step_stable", earlier
+    return "insufficient_data", None
+
+
+def check_rule_c_tail(active_ts, active_ys):
+    """Rule C as a data pre-check (official brief): a clear upward
+    departure only at the very end, with 2-5 elevated active readings
+    after excluding glitches and under 7 days from the departure
+    midpoint to the last active time, is insufficient_data -- even when
+    the departure is too small for the model comparison to see (a
+    2-5 reading tail cannot win a BIC split at the last bins). Returns
+    ("insufficient_data", None), ("step_stable", onset) for an earlier
+    confirmed change, or None to let the model decide."""
+    n = len(active_ts)
+    if n < 15:
+        return None
+    glitch = glitch_mask(active_ys)
+    # Baseline from the START of the series (first quarter of the active
+    # readings), not the bulk median: when a step sits mid-series the
+    # bulk median lands between the two levels, which would put the
+    # elevation threshold inside the post-change distribution and fake
+    # a short "elevated tail" out of noise. Noise scale from first
+    # differences of the active log values.
+    base = median(active_ys[:max(5, n // 4)])
+    diffs = [active_ys[i + 1] - active_ys[i] for i in range(n - 1)]
+    sigma = max(mad_sigma(diffs, 0.0) / math.sqrt(2.0), 0.02)
+    lift_min = max(0.15, 3.0 * sigma)
+    hi_thr = base + lift_min
+    # Walk back from the end over non-glitch readings: the trailing run
+    # of elevated readings, allowing a single noise dip. Six or more
+    # means the change is not tail-only.
+    idx = [i for i in range(n) if not glitch[i]]
+    if len(idx) < 3:
+        return None
+    count, dips = 0, 0
+    j = len(idx) - 1
+    first_elev = None
+    while j >= 0:
+        i = idx[j]
+        if active_ys[i] >= hi_thr:
+            count += 1
+            first_elev = i
+            if count >= 6:
+                return None
+        else:
+            dips += 1
+            if dips >= 2:
+                break
+        j -= 1
+    if first_elev is None or not 2 <= count <= 5:
+        return None
+    # Time: last active timestamp minus the midpoint between the last
+    # pre-departure active timestamp and the first elevated tail
+    # timestamp -- under 7 days. Glitches count as timestamps here.
+    pre = [t for t in active_ts if t < active_ts[first_elev]]
+    if not pre:
+        return None
+    midpoint = (pre[-1] + active_ts[first_elev]) / 2.0
+    if active_ts[-1] - midpoint >= 7.0:
+        return None
+    # An earlier confirmed change is the answer, not insufficient_data.
+    earlier = earlier_confirmed_change(active_ts, active_ys,
+                                       active_ts[first_elev], lift_min)
+    if earlier is not None:
+        return "step_stable", earlier
+    # The departure must be ONLY at the very end: the readings just
+    # before the tail must sit at the baseline. If their median is
+    # already clearly above base, the level rose earlier -- a confirmed
+    # change, not a tail departure. (A reading-by-reading walk-back to
+    # the departure start is too fragile under noise: one dip stops it
+    # and a noisy mid-series step then looks like a tail departure.)
+    pos = idx.index(first_elev)
+    kp = min(20, pos)
+    if kp >= 5:
+        pre_seg = [active_ys[idx[pos - kp + q]] for q in range(kp)]
+        med_pre = median(pre_seg)
+        se = 1.25 * sigma / math.sqrt(kp)
+        if med_pre > base + max(0.08, 2.5 * se):
+            return None
+    # Not a return to an earlier high regime: the earliest part of the
+    # series must sit clearly below the tail level.
+    tail_level = median([active_ys[i] for i in idx[pos:]
+                         if active_ys[i] >= hi_thr])
+    lift = tail_level - base
+    pre_ys = active_ys[:first_elev]
+    if pre_ys:
+        k = max(3, len(pre_ys) // 4)
+        early_level = median(pre_ys[:k])
+        if early_level >= tail_level - max(0.15, 0.3 * lift):
+            return None
+    return "insufficient_data", None
 
 
 # ----------------------------------------------------------------- binning
@@ -316,9 +535,25 @@ def classify_case(ts, vs):
     if ts[-1] - ts[0] <= 0:
         return "insufficient_data", None
 
-    # --- clean
-    ts, ys = drop_floor(ts, ys)
-    ts, ys = drop_isolated_spikes(ts, ys)
+    # --- rules A and B (official brief): they take precedence regardless
+    # of shape. "Active" readings exclude low inactive (floor) readings;
+    # glitches during active periods still count as readings/timestamps,
+    # so the active set is taken BEFORE isolated spikes are removed.
+    # Times are elapsed days; B fires when the active span is under 14.
+    active_ts, active_ys = drop_floor(ts, ys)
+    if len(active_ts) < 15:
+        return "insufficient_data", None
+    if active_ts[-1] - active_ts[0] < 14.0:
+        return "insufficient_data", None
+
+    # --- rule C pre-check: a tail-only departure too small for the
+    # model comparison to see is still insufficient_data, not no_change.
+    c_tail = check_rule_c_tail(active_ts, active_ys)
+    if c_tail is not None:
+        return c_tail
+
+    # --- clean (spike removal only; the floor is already excluded above)
+    ts, ys = drop_isolated_spikes(active_ts, active_ys)
     if len(ts) < 15 or ts[-1] - ts[0] <= 0:
         return "insufficient_data", None
 
@@ -411,7 +646,9 @@ def classify_case(ts, vs):
             pre2, post2 = seg_mean(0, k_s), seg_mean(k_s, m)
             if abs(post2 - pre2) < max(0.15, 3.0 * sigma):
                 return "no_change", None
-            return "step_stable", refine_onset(ts, ys, k_s, ct, cy)
+            onset = refine_onset(ts, ys, k_s, ct, cy)
+            return finalize_change("step_stable", onset, active_ts,
+                                   active_ys, pre2, post2 - pre2, lift_min)
         onset_bin = k
     else:  # bump
         k1, k2 = params[0], params[1]
@@ -424,7 +661,9 @@ def classify_case(ts, vs):
                 return "no_change", None
             if abs(tail - base) > 0.5 * peak:
                 # never really came back: this is a step, not a spike
-                return "step_stable", refine_onset(ts, ys, k1, ct, cy)
+                onset = refine_onset(ts, ys, k1, ct, cy)
+                return finalize_change("step_stable", onset, active_ts,
+                                       active_ys, base, peak, lift_min)
         else:
             # middle sits BELOW the base: a downward bump. If the level
             # stayed down it is a downward step; a dip that recovered is
@@ -432,12 +671,22 @@ def classify_case(ts, vs):
             drop = base - mid
             if base - tail < 0.5 * drop:
                 return "no_change", None
-            return "step_stable", refine_onset(ts, ys, k1, ct, cy)
+            onset = refine_onset(ts, ys, k1, ct, cy)
+            return finalize_change("step_stable", onset, active_ts,
+                                   active_ys, base, -drop, lift_min)
         onset_bin = k1
 
     label = {"step": "step_stable", "ramp": "sustained_rise",
              "bump": "spike_recovery"}[model]
-    return label, refine_onset(ts, ys, onset_bin, ct, cy)
+    onset = refine_onset(ts, ys, onset_bin, ct, cy)
+    if model == "step":
+        pre_level, lift_v = pre, lift
+    elif model == "ramp":
+        pre_level, lift_v = pre, lift
+    else:  # bump: a recovered spike, rule C never applies to it
+        pre_level, lift_v = base, peak
+    return finalize_change(label, onset, active_ts, active_ys,
+                           pre_level, lift_v, lift_min)
 
 
 def refine_onset(ts, ys, k_bin, ct, cy):
